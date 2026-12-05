@@ -21,7 +21,7 @@ import (
 	"github.com/arttu76/xfer/internal/wirelog"
 )
 
-var version = "1.3.0"
+var version = "1.4.0"
 
 func main() {
 	port := flag.Int("p", constants.DefaultPort, "port to use")
@@ -32,7 +32,8 @@ func main() {
 	flag.BoolVar(secure, "secure", false, "secure mode")
 	noURL := flag.Bool("n", false, "disallow the [U]RL download option in the file listing")
 	flag.BoolVar(noURL, "no-url", false, "disallow URL downloads")
-	noUpload := flag.Bool("no-upload", false, "disallow the [P]ut upload option in the file listing")
+	allowUpload := flag.Bool("allow-upload", false, "allow the [P]ut upload option in the file listing")
+	allowDelete := flag.Bool("allow-delete", false, "allow N!! (delete the file from the server after a successful download)")
 	onlyX := flag.Bool("onlyx", false, "force XMODEM for every transfer (skip protocol prompt; cancel/view no longer reachable)")
 	onlyZ := flag.Bool("onlyz", false, "force ZMODEM for every transfer (skip protocol prompt; cancel/view no longer reachable)")
 	onlyK := flag.Bool("onlyk", false, "force Kermit for every transfer (skip protocol prompt; cancel/view no longer reachable)")
@@ -54,8 +55,10 @@ func main() {
 		fmt.Fprintf(os.Stderr, "  -d, --directory <string>  directory to serve (default: current directory)\n")
 		fmt.Fprintf(os.Stderr, "  -s, --secure              secure mode: don't allow user to change directories\n")
 		fmt.Fprintf(os.Stderr, "  -n, --no-url              disallow the [U]RL download option in the file listing\n")
-		fmt.Fprintf(os.Stderr, "      --no-upload           disallow the [P]ut upload option in the file listing\n")
-		fmt.Fprintf(os.Stderr, "                            (implied by --secure)\n")
+		fmt.Fprintf(os.Stderr, "      --allow-upload        allow the [P]ut upload option in the file listing\n")
+		fmt.Fprintf(os.Stderr, "                            (ignored with --secure)\n")
+		fmt.Fprintf(os.Stderr, "      --allow-delete        allow N!! to delete the file from the server after\n")
+		fmt.Fprintf(os.Stderr, "                            a successful download (ignored with --secure)\n")
 		fmt.Fprintf(os.Stderr, "      --onlyx               force XMODEM for every transfer (skip protocol prompt;\n")
 		fmt.Fprintf(os.Stderr, "                            cancel/view no longer reachable)\n")
 		fmt.Fprintf(os.Stderr, "      --onlyz               force ZMODEM for every transfer (skip protocol prompt;\n")
@@ -129,14 +132,16 @@ func main() {
 		os.Exit(2)
 	}
 
-	// --secure forces --no-upload: a host that has locked navigation also
-	// shouldn't accept inbound files into the served tree.
-	uploadDisabled := *noUpload || *secure
+	// Uploads and deletes are off by default. --secure overrides both: a
+	// host that has locked navigation must not change the served tree.
+	uploadDisabled := !*allowUpload || *secure
+	deleteAllowed := *allowDelete && !*secure
 
 	cfg := &session.Config{
 		SecureMode:        *secure,
 		NoURL:             *noURL,
 		NoUpload:          uploadDisabled,
+		AllowDelete:       deleteAllowed,
 		TermDetect:        !*noTermDetect,
 		TermWidth:         *termWidth,
 		TermHeight:        *termHeight,
@@ -478,7 +483,17 @@ func handleNavigateInput(ctx *session.Context, cfg *session.Config, data []byte,
 			_ = ctx.Writeln("")
 			numStr := buf.String()
 			buf.Reset()
-			n := atoiSafe(numStr)
+			after := session.AfterNone
+			switch {
+			case strings.HasSuffix(numStr, "!!"):
+				after = session.AfterMove
+			case strings.HasSuffix(numStr, "!"):
+				after = session.AfterDisconnect
+			}
+			n := atoiSafe(strings.TrimRight(numStr, "!"))
+			// SelectFile reads AfterTransfer to decide whether to show the
+			// shortcut tip. Opening a directory resets it via ListFiles.
+			ctx.AfterTransfer = after
 			navigator.SelectFile(ctx, n, cfg, confirmReady)
 			return
 		}
@@ -489,11 +504,31 @@ func handleNavigateInput(ctx *session.Context, cfg *session.Config, data []byte,
 			_, _ = ctx.Conn.Write([]byte{'\b', ' ', '\b'})
 			continue
 		}
-		if unicode.IsDigit(r) {
+		if r == '!' && acceptBang(buf.String(), cfg) {
+			buf.WriteRune(r)
+			_, _ = ctx.Conn.Write([]byte{'!'})
+			continue
+		}
+		if unicode.IsDigit(r) && !strings.HasSuffix(buf.String(), "!") {
 			buf.WriteRune(r)
 			_, _ = ctx.Conn.Write([]byte(string(r)))
 		}
 	}
+}
+
+// acceptBang reports whether a "!" may be appended to the typed selection
+// buf: one "!" after at least one digit, and a second one only when
+// --allow-delete is set, because "!!" deletes the source.
+func acceptBang(buf string, cfg *session.Config) bool {
+	switch {
+	case buf == "":
+		return false
+	case strings.HasSuffix(buf, "!!"):
+		return false
+	case strings.HasSuffix(buf, "!"):
+		return cfg.AllowDelete
+	}
+	return true
 }
 
 // handleURLInput collects a URL one byte at a time. Enter submits; an empty

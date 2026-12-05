@@ -146,6 +146,7 @@ func ListFiles(ctx *session.Context, cfg *session.Config) {
 	ctx.RequestedBody = nil
 	ctx.NavState = nil
 	ctx.UploadName = ""
+	ctx.AfterTransfer = session.AfterNone
 
 	_ = ctx.Writeln(fmt.Sprintf("----- %s -----", ctx.Path))
 	all := GetEntries(ctx, cfg)
@@ -461,10 +462,24 @@ func SelectFile(ctx *session.Context, n int, cfg *session.Config, onSelected fun
 	ctx.RequestedFile = abs
 	ctx.RequestedName = sel.Name
 	ctx.RequestedBody = data
+	if ctx.AfterTransfer == session.AfterNone {
+		showSuffixHint(ctx, cfg)
+	}
 	AnnounceBuffered(ctx)
 	if onSelected != nil {
 		onSelected(ctx)
 	}
+}
+
+// showSuffixHint tells the user about the "!"/"!!" shortcuts after a
+// plain-number pick, so the listing prompt itself stays short. The "!!"
+// part is shown only when --allow-delete is set.
+func showSuffixHint(ctx *session.Context, cfg *session.Config) {
+	if cfg.AllowDelete {
+		_ = ctx.Writeln("Tip: type N! to disconnect after the download, N!! to also delete the file from the server.")
+		return
+	}
+	_ = ctx.Writeln("Tip: type N! to disconnect after the download.")
 }
 
 // WriteUploadedFile writes `body` to ctx.Path/name. It enforces the

@@ -17,6 +17,16 @@ const (
 	ModeEnterUploadName // XMODEM upload: collecting destination filename
 )
 
+// AfterTransfer says what happens once a download finishes successfully.
+// The user picks it with a "!" or "!!" suffix on the file number.
+type AfterTransfer int
+
+const (
+	AfterNone       AfterTransfer = iota // return to the listing (plain "3")
+	AfterDisconnect                      // "3!": close the connection
+	AfterMove                            // "3!!": delete the source file, then close
+)
+
 type Context struct {
 	Mode Mode
 	Path string
@@ -58,12 +68,20 @@ type Context struct {
 	// an XMODEM upload (the protocol carries no filename of its own). Cleared
 	// each time the navigator returns to the listing.
 	UploadName string
+
+	// AfterTransfer is the post-download action chosen with the "!"/"!!"
+	// suffix. Cleared each time the navigator returns to the listing.
+	AfterTransfer AfterTransfer
 }
 
 type Config struct {
 	SecureMode bool
 	NoURL      bool
 	NoUpload   bool
+
+	// AllowDelete enables the "N!!" shortcut, which deletes the source
+	// file after a successful download. Set by --allow-delete.
+	AllowDelete bool
 
 	// TermDetect enables the connect-time ANSI cursor-position probe. When
 	// false, TermWidth/TermHeight are used directly with no probe and no

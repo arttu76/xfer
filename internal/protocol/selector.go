@@ -2,6 +2,7 @@ package protocol
 
 import (
 	"fmt"
+	"os"
 	"strings"
 	"time"
 
@@ -35,12 +36,45 @@ func ShowTransferComplete(ctx *session.Context, cfg *session.Config, proto strin
 		msg := fmt.Sprintf("%s transfer of %s completed successfully", proto, ctx.RequestedFile)
 		logger.Info(msg)
 		_ = ctx.Writeln(msg)
+		if finishAfterTransfer(ctx, cfg) {
+			return
+		}
 	} else {
 		msg := fmt.Sprintf("%s transfer stopped with exit code %d", proto, exitCode)
 		logger.Info(msg)
 		_ = ctx.Writeln(msg)
 	}
 	navigator.ListFiles(ctx, cfg)
+}
+
+// finishAfterTransfer runs the "!"/"!!" post-download action after a
+// successful transfer. Returns true when the connection was closed and the
+// caller must not redraw the listing. A failed transfer never gets here,
+// so a failed "3!!" keeps both the file and the connection.
+func finishAfterTransfer(ctx *session.Context, cfg *session.Config) bool {
+	switch ctx.AfterTransfer {
+	case session.AfterMove:
+		if !cfg.AllowDelete {
+			// Defensive: the input handler refuses "!!" in this mode.
+			break
+		}
+		if err := os.Remove(ctx.RequestedFile); err != nil {
+			msg := fmt.Sprintf("Could not delete %s: %v", ctx.RequestedFile, err)
+			logger.Error(msg)
+			_ = ctx.Writeln(msg)
+			// Stay connected so the user sees the file was not moved.
+			return false
+		}
+		msg := fmt.Sprintf("Deleted %s from server", ctx.RequestedFile)
+		logger.Info(msg)
+		_ = ctx.Writeln(msg)
+	case session.AfterDisconnect:
+	default:
+		return false
+	}
+	_ = ctx.Writeln("Goodbye!")
+	_ = ctx.Conn.Close()
+	return true
 }
 
 // ShowUploadProtocolPrompt asks which protocol the client will use to send

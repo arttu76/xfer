@@ -37,7 +37,7 @@ When running xfer, you probably don't need to change any options, but you can us
 
 ```
 $ xfer -h
-xfer v1.3.0 — XMODEM / ZMODEM / Kermit file server + viewer for old computers
+xfer v1.4.0 — XMODEM / ZMODEM / Kermit file server + viewer for old computers
 
 Usage: xfer [flags]
 
@@ -45,8 +45,10 @@ Usage: xfer [flags]
   -d, --directory <string>  directory to serve (default: current directory)
   -s, --secure              secure mode: don't allow user to change directories
   -n, --no-url              disallow the [U]RL download option in the file listing
-      --no-upload           disallow the [P]ut upload option in the file listing
-                            (implied by --secure)
+      --allow-upload        allow the [P]ut upload option in the file listing
+                            (ignored with --secure)
+      --allow-delete        allow N!! to delete the file from the server after
+                            a successful download (ignored with --secure)
       --onlyx               force XMODEM for every transfer (skip protocol prompt;
                             cancel/view no longer reachable)
       --onlyz               force ZMODEM for every transfer (skip protocol prompt;
@@ -86,6 +88,7 @@ Terminal size: 80x25
 3 ... mule.prg
 4 ... wizball.prg
 1-4, [U]RL, [P]ut, [S]earch, [R]efresh, e[X]it: 3
+Tip: type N! to disconnect after the download, N!! to also delete the file from the server.
 Ready to download mule.prg
 Size: 48829 bytes
 MD5:  9a982e21160b982a02fd43412f14e127
@@ -97,6 +100,17 @@ Please start your ZMODEM receiver NOW.
 Size and MD5 are shown **before** the protocol prompt so you can see
 how big the file is before picking a protocol — XMODEM is fine for
 small files, ZMODEM is much faster on larger ones.
+
+Add a suffix to the file number to choose what happens after a
+successful download:
+
+- `3` returns to the listing.
+- `3!` disconnects.
+- `3!!` deletes the file from the server, then disconnects. This moves
+  the file to the client. It is available only when you start XFER
+  with `--allow-delete` (and without `--secure`).
+
+If the download fails, XFER keeps the file and the connection.
 
 For ZMODEM, most terminals (Term 4.8, NComm, SyncTerm, etc.) auto-detect
 and start receiving. For XMODEM and Kermit you need to manually trigger
@@ -164,7 +178,7 @@ Disable this feature with `-n` / `--no-url` (see Security Notes below).
 
 ### Uploading a file from the client
 
-Press **P** at the listing to send a file from the client *up* to the
+Start XFER with `--allow-upload`, then press **P** at the listing to send a file from the client *up* to the
 host. xfer asks which protocol the client will use and the host receives
 the file into the directory you're currently browsing. **XMODEM**,
 **ZMODEM**, and **Kermit** are all supported on the upload side.
@@ -181,9 +195,10 @@ Notes:
 - XMODEM also has no length field, so the standard convention is used:
   trailing 0x1A (Ctrl-Z) padding bytes are stripped from the last
   block. Binary files that genuinely end in 0x1A will be truncated.
-- Disable uploads with `--no-upload`. `--secure` also implies
-  `--no-upload` since a host that has locked navigation also shouldn't
-  accept inbound files into the served tree.
+- Uploads are disabled by default. Enable them with `--allow-upload`.
+  `--secure` disables uploads even with `--allow-upload`, because a host
+  that has locked navigation must not accept inbound files into the
+  served tree.
 
 ### Forcing a single protocol
 
@@ -303,8 +318,9 @@ ZFILE handshake, and Kermit S/F/D/Z/B sequencing.
 - The upload feature (`P` at the listing) writes a file the *client* sends
   into the directory the client is currently browsing. Existing files are
   never overwritten — collisions are refused and the user is asked to pick
-  a different name. Disable uploads with `--no-upload`; `--secure` already
-  implies it.
+  a different name. Uploads are disabled unless you start XFER with
+  `--allow-upload`, and `--secure` always disables them. File deletion
+  (`N!!`) is disabled unless you start XFER with `--allow-delete`.
 - The URL download feature (`U` at the listing) makes the *server* perform
   the HTTP request on its own network. A connected client can therefore ask
   xfer to fetch any URL the host itself can reach — including machines on
