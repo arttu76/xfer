@@ -21,7 +21,7 @@ import (
 	"github.com/arttu76/xfer/internal/wirelog"
 )
 
-var version = "1.4.0"
+var version = "1.4.1"
 
 func main() {
 	port := flag.Int("p", constants.DefaultPort, "port to use")
@@ -297,6 +297,7 @@ func handleConnection(conn net.Conn, initialPath string, cfg *session.Config, re
 		return func(c *session.Context) {
 			stopReader()
 			f(c)
+			drainInput(conn)
 			startReader()
 		}
 	}
@@ -423,6 +424,7 @@ func handleConnection(conn net.Conn, initialPath string, cfg *session.Config, re
 				// pattern as the download dispatch).
 				stopReader()
 				runXmodemUpload(c, cfg)
+				drainInput(conn)
 				startReader()
 			})
 			continue
@@ -662,6 +664,34 @@ func finishUpload(ctx *session.Context, cfg *session.Config, proto, name string,
 	}
 	logger.Info(fmt.Sprintf("Uploaded %s (%d bytes) to %s via %s", name, len(body), dest, proto))
 	protocol.ShowUploadComplete(ctx, cfg, proto, name, true, "")
+}
+
+// drainInput discards bytes the client sends right after a transfer. Some
+// clients (Term 4.8 on Amiga) send protocol bytes after the transfer ends,
+// such as a repeated ZFIN or "OO". Without this drain those bytes reach
+// the listing prompt as keystrokes. A stray "P" then starts a new upload,
+// and with --onlyz that upload waits for a sender that never comes.
+// Reads until the line is quiet for drainQuiet, at most drainMax.
+func drainInput(conn net.Conn) {
+	const (
+		drainQuiet = 500 * time.Millisecond
+		drainMax   = 5 * time.Second
+	)
+	start := time.Now()
+	buf := make([]byte, 256)
+	total := 0
+	for time.Since(start) < drainMax {
+		_ = conn.SetReadDeadline(time.Now().Add(drainQuiet))
+		n, err := conn.Read(buf)
+		total += n
+		if err != nil {
+			break
+		}
+	}
+	_ = conn.SetReadDeadline(time.Time{})
+	if total > 0 {
+		logger.Info(fmt.Sprintf("Discarded %d byte(s) received after the transfer", total))
+	}
 }
 
 func boolCount(bs ...bool) int {

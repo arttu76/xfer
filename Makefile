@@ -1,4 +1,4 @@
-VERSION ?= 1.4.0
+VERSION ?= 1.4.1
 BINDIR = bin
 LDFLAGS = -s -w -X main.version=$(VERSION)
 GOFLAGS = -trimpath
