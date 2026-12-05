@@ -21,7 +21,7 @@ import (
 	"github.com/arttu76/xfer/internal/wirelog"
 )
 
-var version = "1.4.1"
+var version = "1.4.2"
 
 func main() {
 	port := flag.Int("p", constants.DefaultPort, "port to use")

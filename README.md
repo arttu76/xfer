@@ -37,7 +37,7 @@ When running xfer, you probably don't need to change any options, but you can us
 
 ```
 $ xfer -h
-xfer v1.4.1 — XMODEM / ZMODEM / Kermit file server + viewer for old computers
+xfer v1.4.2 — XMODEM / ZMODEM / Kermit file server + viewer for old computers
 
 Usage: xfer [flags]
 

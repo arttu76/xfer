@@ -16,6 +16,17 @@ import (
 // both directions.
 const receiveTimeout = activityTimeout
 
+// receiveIdleTimeout ends a transfer that has started (first valid header
+// seen) when no valid header or subpacket arrives for this long. A healthy
+// sender retries within about 10 seconds. Term 4.8 on Amiga sends no CAN
+// sequence when the user clicks Abort, so without this limit stray bytes
+// (the user typing at a dead transfer) kept the 60-second activity timeout
+// alive indefinitely.
+const receiveIdleTimeout = 20 * time.Second
+
+// errSenderIdle is returned when the sender stops sending valid frames.
+var errSenderIdle = errors.New("ZMODEM: sender stopped (no valid data for 20 seconds)")
+
 // ReceiveResult bundles the bytes + filename + (optional) advertised size
 // pulled out of the sender's ZFILE info subpacket.
 type ReceiveResult struct {
@@ -61,6 +72,9 @@ func Receive(conn net.Conn, cfg ReceiveConfig) (ReceiveResult, error) {
 		return ReceiveResult{}, err
 	default:
 		logger.Error(fmt.Sprintf("ZMODEM receive failed: %s", strings.TrimPrefix(err.Error(), "io: ")))
+		// Tell the client to leave its transfer mode, in case it is still
+		// in it (for example a sender that stalled without cancelling).
+		_, _ = conn.Write(cancelEcho)
 		return ReceiveResult{}, err
 	}
 }
@@ -82,6 +96,49 @@ type receiver struct {
 	crc32Mode bool
 
 	startedAt time.Time
+
+	// lastProgress is when the last valid header or subpacket arrived.
+	// Zero until the first one, so the wait for the sender to start
+	// uses the longer receiveTimeout.
+	lastProgress time.Time
+}
+
+// readByte reads one byte, bounded by receiveTimeout before the first
+// valid frame and by receiveIdleTimeout since the last valid frame after
+// that. Junk bytes do not extend the idle deadline.
+func (r *receiver) readByte() (byte, error) {
+	timeout := receiveTimeout
+	if !r.lastProgress.IsZero() {
+		timeout = time.Until(r.lastProgress.Add(receiveIdleTimeout))
+		if timeout <= 0 {
+			return 0, errSenderIdle
+		}
+	}
+	b, err := r.reader.readByte(timeout)
+	if err != nil && !r.lastProgress.IsZero() && !errors.Is(err, ErrCancelled) &&
+		time.Since(r.lastProgress) >= receiveIdleTimeout {
+		return 0, errSenderIdle
+	}
+	return b, err
+}
+
+// readHeader reads the next valid header and records progress.
+func (r *receiver) readHeader() (byte, uint32, error) {
+	frame, count, err := r.readHeaderRaw()
+	if err == nil {
+		r.lastProgress = time.Now()
+	}
+	return frame, count, err
+}
+
+// readSubpacket reads the next subpacket and records progress when its
+// CRC is valid.
+func (r *receiver) readSubpacket() ([]byte, byte, error) {
+	data, kind, err := r.readSubpacketRaw()
+	if err == nil {
+		r.lastProgress = time.Now()
+	}
+	return data, kind, err
 }
 
 // buildHeader emits an outbound binary header in whichever CRC flavor the
@@ -155,15 +212,16 @@ func (r *receiver) run() (ReceiveResult, error) {
 	}, nil
 }
 
-// zrinitBufsize is the receive-window size advertised in ZRINIT (ZP2/ZP3).
-// Senders stream subpackets with ZCRCG (no ACK) until they've sent this many
-// bytes, then switch to ZCRCW (ACK required). Setting this matters because
-// some vintage receivers treat 0 as "I can buffer almost nothing — ACK every
-// subpacket", which collapses real-world throughput to a handful of bytes
-// per second on a high-latency link (xprzmodem.library on Amiga is the
-// motivating case). 8192 matches our own sender's subpacketsPerAck*subpacketSize
-// burst size and keeps modern senders (lrzsz) streaming.
-const zrinitBufsize = 8192
+// zrinitBufsize is the receive buffer size advertised in ZRINIT (ZP0/ZP1).
+// 0 means "no limit, stream the whole file without waiting for ACKs", which
+// is what lrzsz rz sends by default.
+//
+// History: before v1.4.2 the capability flags went into ZP0 instead of ZF0
+// (ZP3). Senders then read the flags as the buffer size: 0x03 gave a 3-byte
+// window, and later 0x23 (with CanFC32) a 35-byte window. Every 35 bytes the
+// sender stopped for a ZACK round trip, so Term 4.8 on Amiga uploaded at
+// about 65 bytes per second.
+const zrinitBufsize = 0
 
 func (r *receiver) sendZRINIT() error {
 	// ZHEX form: lrzsz/Term 4.8 senders look for ZRINIT in hex headers
@@ -171,13 +229,13 @@ func (r *receiver) sendZRINIT() error {
 	// header from the receive side can be ZBIN since the sender's reply
 	// scanners accept either, but ZRINIT is special.
 	//
-	// Layout: ZP0=ZF0 capability flags, ZP1=ZF1 (unused), ZP2=bufsize lo,
-	// ZP3=bufsize hi.
+	// Layout per the ZMODEM spec: ZP0/ZP1 = receive buffer size (low,
+	// high), ZF1 = ZP2 (unused), ZF0 = ZP3 = capability flags.
+	// BuildZhexHeader writes count low byte first, so ZP0 is bits 0-7 and
+	// ZF0 is bits 24-31.
 	//
-	// CanFC32 is set because we actually decode CRC32 headers and
-	// subpackets — being explicit beats letting old senders infer it
-	// from a byte they happened to misparse out of our bufsize bytes.
-	flags := uint32(CanFDX|CanOVIO|CanFC32) | (uint32(zrinitBufsize) << 16)
+	// CanFC32 is set because we decode CRC32 headers and subpackets.
+	flags := uint32(zrinitBufsize&0xffff) | uint32(CanFDX|CanOVIO|CanFC32)<<24
 	header := BuildZhexHeader(FrameZRINIT, flags)
 	_, err := r.conn.Write(header)
 	return err
@@ -378,9 +436,9 @@ func (r *receiver) readOOBestEffort() {
 // to the sender, so we never expect ZBIN32 in normal operation. If one
 // arrives we ignore it and keep scanning — better than hard-failing on a
 // non-conforming peer.
-func (r *receiver) readHeader() (byte, uint32, error) {
+func (r *receiver) readHeaderRaw() (byte, uint32, error) {
 	for {
-		b, err := r.reader.readByte(receiveTimeout)
+		b, err := r.readByte()
 		if err != nil {
 			return 0, 0, err
 		}
@@ -388,21 +446,21 @@ func (r *receiver) readHeader() (byte, uint32, error) {
 			continue
 		}
 		// One ZPAD seen — peek ahead.
-		b2, err := r.reader.readByte(receiveTimeout)
+		b2, err := r.readByte()
 		if err != nil {
 			return 0, 0, err
 		}
 		switch {
 		case b2 == ZPAD:
 			// ZHEX form: ZPAD ZPAD ZDLE 'B' <14 hex chars> CR LF [XON]
-			b3, err := r.reader.readByte(receiveTimeout)
+			b3, err := r.readByte()
 			if err != nil {
 				return 0, 0, err
 			}
 			if b3 != ZDLE {
 				continue
 			}
-			b4, err := r.reader.readByte(receiveTimeout)
+			b4, err := r.readByte()
 			if err != nil {
 				return 0, 0, err
 			}
@@ -418,7 +476,7 @@ func (r *receiver) readHeader() (byte, uint32, error) {
 			}
 			return frame, count, nil
 		case b2 == ZDLE:
-			b3, err := r.reader.readByte(receiveTimeout)
+			b3, err := r.readByte()
 			if err != nil {
 				return 0, 0, err
 			}
@@ -461,7 +519,7 @@ func (r *receiver) readHeader() (byte, uint32, error) {
 func (r *receiver) readHexBody() (byte, uint32, bool, error) {
 	hex := make([]byte, 14)
 	for i := range hex {
-		b, err := r.reader.readByte(receiveTimeout)
+		b, err := r.readByte()
 		if err != nil {
 			return 0, 0, false, err
 		}
@@ -545,12 +603,12 @@ func (r *receiver) readBinBody(_ bool) (byte, uint32, bool, error) {
 func (r *receiver) readEscapedBytes(n int) ([]byte, error) {
 	out := make([]byte, 0, n)
 	for len(out) < n {
-		b, err := r.reader.readByte(receiveTimeout)
+		b, err := r.readByte()
 		if err != nil {
 			return nil, err
 		}
 		if b == ZDLE {
-			b2, err := r.reader.readByte(receiveTimeout)
+			b2, err := r.readByte()
 			if err != nil {
 				return nil, err
 			}
@@ -587,10 +645,10 @@ func unescapeByte(b byte) byte {
 // CRC failed or the read aborted. CRC failures don't drain past the bad
 // CRC bytes — the outer code requests retransmit and lets readHeader's
 // junk-skipping logic resync on the next header.
-func (r *receiver) readSubpacket() ([]byte, byte, error) {
+func (r *receiver) readSubpacketRaw() ([]byte, byte, error) {
 	data := make([]byte, 0, subpacketSize)
 	for {
-		b, err := r.reader.readByte(receiveTimeout)
+		b, err := r.readByte()
 		if err != nil {
 			return nil, 0, err
 		}
@@ -598,7 +656,7 @@ func (r *receiver) readSubpacket() ([]byte, byte, error) {
 			data = append(data, b)
 			continue
 		}
-		b2, err := r.reader.readByte(receiveTimeout)
+		b2, err := r.readByte()
 		if err != nil {
 			return nil, 0, err
 		}
